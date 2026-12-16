@@ -1,0 +1,61 @@
+#!/bin/sh
+# Fake curl for tests/run.uc: a stand-in for ipleak.net.
+#
+#   https://<session>-<label>.ipleak.net/dnsdetection/   a lookup: records the
+#       session as resolved by every address in $STATE/resolvers
+#   the same with --connect-to                          the collect: answers
+#       {"ip": {...}} with the session's resolvers, adds no lookup
+#   https://ipleak.net/json/<ip>                         $STATE/info/<ip>.json
+#   https://ipv4.ipleak.net/json/, ipv6                 $STATE/router4.json, router6.json
+#
+# Every request is logged to $STATE/log as "<kind> <detail>". A missing
+# fixture behaves like a failed request: no output.
+set -u
+: "${STATE:?}"
+log() { echo "$*" >> "$STATE/log"; }
+
+out=- connect=0 parallel=0
+answer() {  # answer <url> <output>
+    url=$1 dest=$2 body=
+    case "$url" in
+        https://ipv4.ipleak.net/json/) log router4; body=$(cat "$STATE/router4.json" 2>/dev/null) ;;
+        https://ipv6.ipleak.net/json/) log router6; body=$(cat "$STATE/router6.json" 2>/dev/null) ;;
+        https://ipleak.net/json/*)
+            ip=${url#https://ipleak.net/json/}; log "info $ip"
+            body=$(cat "$STATE/info/$ip.json" 2>/dev/null) ;;
+        https://*.ipleak.net/dnsdetection/)
+            host=${url#https://}; host=${host%%/*}; session=${host%%-*}
+            if [ "$connect" = 1 ]; then
+                log "collect $session"
+                [ -f "$STATE/collect-fails" ] && return
+                ips=
+                if [ -f "$STATE/sessions/$session" ]; then
+                    ips=$(sort -u "$STATE/sessions/$session" | sed 's/.*/"&": 1/' | paste -sd, -)
+                fi
+                body="{\"ip\": {$ips}}"
+            else
+                log "lookup $session ${host#*-}"
+                mkdir -p "$STATE/sessions"
+                cat "$STATE/resolvers" >> "$STATE/sessions/$session" 2>/dev/null
+                body='{}'
+            fi ;;
+        *) log "unknown $url" ;;
+    esac
+    [ -n "$body" ] || return 0
+    if [ "$dest" = - ]; then printf '%s\n' "$body"; else printf '%s\n' "$body" > "$dest"; fi
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -sS|-s|-S) ;;
+        -Z) parallel=1 ;;
+        --max-time|--parallel-max) shift ;;
+        --connect-to) connect=1; log "connect-to $2"; shift ;;
+        -o) out=$2; shift ;;
+        https://*) answer "$1" "$out"; out=- ;;
+        *) log "unexpected-arg $1" ;;
+    esac
+    shift
+done
+[ "$parallel" = 1 ] && log parallel
+exit 0

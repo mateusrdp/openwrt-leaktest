@@ -1,0 +1,126 @@
+name: release
+
+# Run by hand on main (Actions > release > Run workflow), choosing how much
+# to bump: the next version is the latest vX.Y.Z tag bumped by that part
+# (v0.0.0 when there is none). Builds main with the ci workflow at that
+# version and publishes:
+#   - a GitHub Release vX.Y.Z with the .apk files, tagged on that commit
+#   - the signed apk feed on GitHub Pages:
+#       https://<owner>.github.io/<repo>/packages.adb
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version part to bump'
+        type: choice
+        options: [ patch, minor, major ]
+        default: patch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      tag: ${{ steps.next.outputs.tag }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::releases are made from main (this run is on ${GITHUB_REF})"
+          exit 1
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Next version
+        id: next
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          if released=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --points-at HEAD | head -n 1) && [ -n "$released" ]; then
+            echo "::error::this commit is already released as $released"
+            exit 1
+          fi
+          latest=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
+          IFS=. read -r major minor patch <<< "${latest:-v0.0.0}"
+          major=${major#v}
+          case "$BUMP" in
+            major) major=$((major + 1)); minor=0; patch=0 ;;
+            minor) minor=$((minor + 1)); patch=0 ;;
+            patch) patch=$((patch + 1)) ;;
+            *) echo "::error::unknown bump '$BUMP'"; exit 1 ;;
+          esac
+          version="$major.$minor.$patch"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing **v$version** ($BUMP bump from ${latest:-nothing}) from \`${GITHUB_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  github-release:
+    needs: [ version, ci ]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: feed
+          path: dist
+      - name: GitHub Release (creates the tag)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: gh release create "$TAG" dist/*.apk keys/leaktest.pem --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+
+  pages:
+    needs: [ version, github-release ]
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: feed
+          path: site
+      - name: Feed page
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          cp keys/leaktest.pem site/
+          owner="${GITHUB_REPOSITORY_OWNER}"
+          base="https://${owner}.github.io/${GITHUB_REPOSITORY#*/}"
+          cat > site/index.html <<EOF
+          <!doctype html><meta charset="utf-8"><title>openwrt-leaktest apk feed</title>
+          <h1>openwrt-leaktest apk feed (OpenWrt 25.12+)</h1>
+          <p>On the router:</p>
+          <pre>wget -O /etc/apk/keys/leaktest.pem ${base}/leaktest.pem
+          echo '${base}/packages.adb' > /etc/apk/repositories.d/leaktest.list
+          apk update &amp;&amp; apk add luci-app-leaktest</pre>
+          <p>Release: ${TAG}. Source: <a href="https://github.com/${GITHUB_REPOSITORY}">${GITHUB_REPOSITORY}</a></p>
+          EOF
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5

@@ -1,0 +1,47 @@
+'use strict';
+
+// rpcd plugin for luci-app-leaktest. The page runs the browser half of the
+// tests itself (its lookups and WebRTC must come from the browser); the
+// router does what needs no CORS from third-party sites: collecting the DNS
+// result, looking up networks, and the router's own test.
+
+import * as leaktest from 'leaktest';
+
+function isp_asns() {
+	// require at run time: uci is a native module only the router has.
+	const c = require('uci').cursor();
+	return c.get('leaktest', 'main', 'isp_asn') ?? [];
+}
+
+function ip_list(v) {
+	return type(v) == 'array' ? filter(v, leaktest.valid_ip) : [];
+}
+
+return {
+	'luci.leaktest': {
+		// The page's session settings, so its lookups match what's collected.
+		session: {
+			call: function() {
+				return { session: leaktest.new_session(), lookups: leaktest.DNS_LOOKUPS };
+			}
+		},
+		dns_collect: {
+			args: { session: 'session' },
+			call: function(req) {
+				return leaktest.dns_collect(req.args.session, leaktest.DNS_SETTLE_MS);
+			}
+		},
+		analyse: {
+			args: { exit: [], dns: [], webrtc: [] },
+			call: function(req) {
+				const a = req.args;
+				return leaktest.analyse({ exit: ip_list(a.exit), dns: ip_list(a.dns), webrtc: ip_list(a.webrtc) }, isp_asns());
+			}
+		},
+		router_test: {
+			call: function() {
+				return leaktest.router_test(isp_asns());
+			}
+		}
+	}
+};

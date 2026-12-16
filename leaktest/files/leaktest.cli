@@ -1,0 +1,62 @@
+#!/usr/bin/ucode
+'use strict';
+
+// leaktest - IP and DNS leak test from the router itself.
+//
+//   leaktest            readable report
+//   leaktest --json     the same report as JSON (what LuCI shows)
+//   leaktest info IP... network and location of addresses
+//
+// The ISP's networks come from uci leaktest.main.isp_asn.
+
+import * as leaktest from 'leaktest';
+
+const CLASS = { isp: 'ISP - LEAK', exit: 'exit network', other: 'other network', local: 'not public' };
+const VERDICT = { ok: 'no leak', leak: 'LEAK', check: 'check: networks differ', none: 'nothing found' };
+
+function isp_asns() {
+	// require at run time: uci is a native module only the router has.
+	const c = require('uci').cursor();
+	return c.get('leaktest', 'main', 'isp_asn') ?? [];
+}
+
+function describe(e) {
+	const net = join(' ', filter([ e.asn != null ? `AS${e.asn}` : null, e.isp ], length));
+	const place = join(', ', filter([ e.city, e.country ], length));
+	return sprintf('  %-39s %s%s', e.ip, net || 'unknown network', place ? ` (${place})` : '');
+}
+
+function section(title, entries, v) {
+	print(`${title}: ${VERDICT[v]}\n`);
+	for (let e in entries)
+		print(`${describe(e)}  [${CLASS[e.class] ?? e.class}]\n`);
+}
+
+const args = ARGV;
+if (args[0] == 'info') {
+	const ips = slice(args, 1);
+	for (let ip in ips)
+		if (!leaktest.valid_ip(ip)) {
+			warn(`not an IP address: ${ip}\n`);
+			exit(2);
+		}
+	printf('%.J\n', leaktest.ip_info(ips));
+	exit(0);
+}
+if (length(args) && args[0] != '--json') {
+	warn('usage: leaktest [--json] | leaktest info IP...\n');
+	exit(2);
+}
+
+const report = leaktest.router_test(isp_asns());
+if (args[0] == '--json') {
+	printf('%.J\n', report);
+	exit(0);
+}
+section('Router exit', report.exit, report.verdict.exit);
+section('DNS resolvers seen by ipleak.net', report.dns, report.verdict.dns);
+for (let e in report.errors)
+	warn(`error: ${e}\n`);
+if (report.verdict.dns == 'check')
+	print('Add your ISP\'s AS number (uci leaktest.main.isp_asn) to tell an ISP resolver from a chosen provider.\n');
+exit(report.verdict.exit == 'leak' || report.verdict.dns == 'leak' ? 1 : 0);

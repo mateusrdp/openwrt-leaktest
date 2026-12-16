@@ -1,0 +1,153 @@
+name: ci
+
+# Checks and an .apk build for every push to develop and every pull request.
+# The release workflow runs this same file on main, with the version to
+# release.
+
+on:
+  push:
+    branches: [ develop ]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Package version (X.Y.Z) to build'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  OPENWRT_VERSION: 25.12.6
+  OPENWRT_SERIES: '25.12'
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: No keys or credentials - ever (whole history)
+        run: sh scripts/check-secrets.sh --history
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q shellcheck jq libjson-c-dev cmake
+
+      - name: shellcheck
+        run: shellcheck -s sh scripts/*.sh setup-repo.sh .githooks/pre-commit tests/run.sh tests/stubs/curl
+
+      - name: JSON and JavaScript syntax
+        run: |
+          for f in .claude/settings.json luci-app-leaktest/root/usr/share/*/*/*.json; do jq empty "$f"; done
+          { echo '(function(){'; cat luci-app-leaktest/htdocs/luci-static/resources/view/leaktest/main.js; echo '})'; } > /tmp/view.js
+          node --check /tmp/view.js
+
+      - name: Build ucode
+        run: |
+          # OpenWrt's ucode isn't packaged for Ubuntu: build the interpreter
+          # with its fs module (uci is stubbed by the tests).
+          git clone -q --depth 1 https://github.com/jow-/ucode /tmp/ucode
+          cmake -S /tmp/ucode -B /tmp/ucode/build -DUBUS_SUPPORT=OFF -DUCI_SUPPORT=OFF -DULOOP_SUPPORT=OFF \
+            -DRTNL_SUPPORT=OFF -DNL80211_SUPPORT=OFF -DRESOLV_SUPPORT=OFF -DSOCKET_SUPPORT=OFF >/dev/null
+          make -C /tmp/ucode/build -j"$(nproc)" >/dev/null
+
+      - name: ucode module, CLI and rpcd plugin compile
+        run: |
+          u="/tmp/ucode/build/ucode -L /tmp/ucode/build -L $PWD/leaktest/files"
+          $u -cmodule -o /tmp/module.ucb leaktest/files/leaktest.uc
+          $u -c -o /tmp/cli.ucb leaktest/files/leaktest.cli
+          $u -c -o /tmp/plugin.ucb luci-app-leaktest/root/usr/share/rpcd/ucode/luci.leaktest
+
+      - name: Offline tests (fake ipleak.net)
+        run: sh tests/run.sh /tmp/ucode/build
+
+  build:
+    needs: checks
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Version
+        id: version
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          # A release passes its version. Other builds use the latest release
+          # tag (or 0.0.0): they aren't published, so it only has to be valid.
+          v="$REQUESTED"
+          if [ -z "$v" ]; then
+            v=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 | sed 's/^v//')
+            v=${v:-0.0.0}
+          fi
+          printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::version '$v' is not X.Y.Z"; exit 1; }
+          # Not committed: the Makefiles keep 0.0.0 and the tag is the record.
+          sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$v/" leaktest/Makefile luci-app-leaktest/Makefile
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Building version **$v**" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pick the OpenWrt SDK image
+        id: sdk
+        run: |
+          # The packages are architecture-independent (PKGARCH:=all), so any
+          # 25.12 SDK builds them for every device. gh-action-sdk pulls
+          # ghcr.io/openwrt/sdk:$ARCH; tag naming has varied between
+          # releases, so use the first candidate that exists.
+          token=$(curl -fsS "https://ghcr.io/token?scope=repository:openwrt/sdk:pull" | jq -r .token)
+          accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+          for t in "x86_64-${OPENWRT_VERSION}" "x86_64-v${OPENWRT_VERSION}" "x86_64-openwrt-${OPENWRT_SERIES}" "x86_64-${OPENWRT_SERIES}"; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H "Accept: $accept" \
+              "https://ghcr.io/v2/openwrt/sdk/manifests/$t")
+            echo "ghcr.io/openwrt/sdk:$t -> HTTP $code"
+            if [ "$code" = 200 ]; then
+              echo "Using ghcr.io/openwrt/sdk:$t"; echo "arch=$t" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+          done
+          echo "::error::no ghcr.io/openwrt/sdk image found for ${OPENWRT_VERSION}"; exit 1
+
+      - name: Signing key matches keys/leaktest.pem
+        env:
+          APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
+        run: |
+          [ -n "$APK_SIGN_KEY" ] || { echo "::error::secret APK_SIGN_KEY is not set (run setup-repo.sh)"; exit 1; }
+          printf '%s\n' "$APK_SIGN_KEY" | openssl ec -pubout 2>/dev/null > /tmp/derived.pem
+          diff -q /tmp/derived.pem keys/leaktest.pem || { echo "::error::APK_SIGN_KEY does not match keys/leaktest.pem"; exit 1; }
+
+      - name: Build with the OpenWrt SDK
+        uses: openwrt/gh-action-sdk@v11
+        env:
+          ARCH: ${{ steps.sdk.outputs.arch }}
+          FEEDNAME: leaktest
+          PACKAGES: leaktest luci-app-leaktest
+          INDEX: 1
+          PRIVATE_KEY: ${{ secrets.APK_SIGN_KEY }}
+          NO_SHFMT_CHECK: 1
+          V: s
+
+      - name: Collect the feed
+        run: |
+          mkdir -p dist
+          find bin/packages -path '*/leaktest/*' -type f \( -name '*.apk' -o -name 'packages.adb' -o -name 'index.json' \) -exec cp {} dist/ \;
+          ls -la dist
+          ls dist/leaktest-*.apk dist/luci-app-leaktest-*.apk >/dev/null
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: feed
+          path: dist/
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: build-logs
+          path: logs/
+          if-no-files-found: ignore
