@@ -1,0 +1,4 @@
+#!/bin/sh
+# Activated by scripts/dev-setup.sh (git config core.hooksPath .githooks).
+# Blocks commits containing keys or credentials.
+exec sh "$(git rev-parse --show-toplevel)/scripts/check-secrets.sh" --staged

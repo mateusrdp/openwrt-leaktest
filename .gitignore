@@ -1,0 +1,17 @@
+# NEVER commit keys or credentials (also enforced by .githooks/pre-commit and
+# CI - see scripts/check-secrets.sh)
+*.conf
+*.key
+*.pem
+!keys/leaktest.pem
+.env
+.env.*
+# personal Claude Code settings (the shared ones are .claude/settings.json)
+.claude/settings.local.json
+
+# build output and caches
+bin/
+dist/
+logs/
+*.apk
+*.ipk

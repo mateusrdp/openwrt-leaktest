@@ -1,0 +1,14 @@
+{
+	"admin/network/leaktest": {
+		"title": "Leak test",
+		"order": 90,
+		"action": {
+			"type": "view",
+			"path": "leaktest/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-leaktest" ],
+			"uci": { "leaktest": true }
+		}
+	}
+}

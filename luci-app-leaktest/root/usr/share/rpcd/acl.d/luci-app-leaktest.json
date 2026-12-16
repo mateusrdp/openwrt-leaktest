@@ -1,0 +1,14 @@
+{
+	"luci-app-leaktest": {
+		"description": "Grant access to the leak tests and their settings",
+		"read": {
+			"ubus": {
+				"luci.leaktest": [ "session", "dns_collect", "analyse", "router_test" ]
+			},
+			"uci": [ "leaktest" ]
+		},
+		"write": {
+			"uci": [ "leaktest" ]
+		}
+	}
+}
